@@ -12,6 +12,8 @@
 
 An MCP server for [Resolume Arena and Avenue](https://resolume.com). Exposes 159 tools by default (209 with `RESOLUME_EXPERIMENTAL_TOOLS=1`) covering composition control, playback, Advanced Output management, and show recovery — so AI assistants can operate Resolume via REST, WebSocket, and OSC.
 
+Checked live against Arena 7.29.0 and 7.23.2 on Windows; what each build does and does not expose is recorded in [docs/LIVE-VALIDATION.md](docs/LIVE-VALIDATION.md).
+
 Built for live production. Pairs with [grandMA2 MCP](https://github.com/drohi-r/grandma2-mcp), [MADRIX MCP](https://github.com/drohi-r/madrix-mcp), [Companion MCP](https://github.com/drohi-r/companion-mcp), and [Beyond MCP](https://github.com/drohi-r/beyond-mcp) for full AI-driven show control.
 
 ## What it does
@@ -35,7 +37,7 @@ uv sync
 uv run python -m resolume_mcp
 ```
 
-Make sure Resolume Arena or Avenue is running with the REST API enabled (Preferences → OSC/HTTP → HTTP API).
+Make sure Resolume Arena or Avenue is running with the webserver and REST API enabled (Preferences → Webserver).
 
 For remote control:
 - use LAN or WireGuard, not the public internet
@@ -57,7 +59,7 @@ The server reads configuration from environment variables. All have sensible def
 | `RESOLUME_ADVANCED_OUTPUT_XML` | `~/Documents/Resolume Arena/Preferences/AdvancedOutput.xml` | Advanced Output XML path |
 | `RESOLUME_SLICES_XML` | `~/Documents/Resolume Arena/Preferences/slices.xml` | Slices XML path |
 | `RESOLUME_AUDIT_LOG` | `~/Documents/Resolume Arena/Logs/resolume-mcp-audit.jsonl` | JSONL audit log of every write and destructive tool call. Set `off` to disable. |
-| `RESOLUME_EXPERIMENTAL_TOOLS` | `false` | Also register the 50 tools that return 404 or do nothing on Arena 7.23: Advanced Output over REST/WebSocket, the `unsubscribe_*` no-ops, `prepare_deck`, `prepare_multiple_decks` and `get_node`. |
+| `RESOLUME_EXPERIMENTAL_TOOLS` | `false` | Also register the 50 tools that return 404 or do nothing on Arena 7.23 and 7.29: Advanced Output over REST/WebSocket, the `unsubscribe_*` no-ops, `prepare_deck`, `prepare_multiple_decks` and `get_node`. |
 
 ## Architecture
 
@@ -72,7 +74,7 @@ graph TD
     E["Resolume Arena / Avenue<br/>HTTP API on port 8080"]
 
     F["Advanced Output Engine<br/>XML inspection · atomic writes · backup"] -.-> A
-    G["Safety Gate<br/>20 destructive ops + generic-tool path gate"] -.-> A
+    G["Safety Gate<br/>33 destructive ops + generic-tool path gate"] -.-> A
 
     style A fill:#1a1a2e,stroke:#9B59FF,color:#fff
     style B fill:#1a1a2e,stroke:#9B59FF,color:#fff
@@ -185,9 +187,21 @@ The server includes 7 operator skills — structured workflows for common live-s
 - Parameter reads come from the REST payload, one request per layer/clip/deck. WebSocket results report `bootstrap_message_count` instead of embedding Resolume's startup state.
 - Named `set_*` tools verify by reading the value back over REST: `value_before`, `value_after`, `verified`.
 - `subscribe_*` tools watch for `duration_s` seconds (max 30) on one connection and return the updates received. Subscriptions end when the call returns, so the `unsubscribe_*` no-ops are only registered with `RESOLUME_EXPERIMENTAL_TOOLS=1`.
-- Advanced Output over REST/WebSocket returns 404 on Arena 7.23 (macOS and Windows), so those tools are hidden unless `RESOLUME_EXPERIMENTAL_TOOLS=1`. The `*_xml` tools work on the local `AdvancedOutput.xml` and are always registered.
+- Effects are numbered from 1 in `get_effect`, `remove_effect`, `rename_effect` and `move_video_effect`; on video the built-in Transform is effect 1. `add_effect` appends, and its optional `effect_index` is Arena's raw 0-based insert offset.
+- `move_video_effect` moves the effect at `effect_index` to position `to_index` (last when omitted), then reports `effects_before`, `effects_after` and `moved`. It rejects out-of-range positions before sending anything, because Arena deletes an effect that is moved past the end of its chain.
+- `clear_composition` runs `clearclips` on every layer (Arena has no clear-composition endpoint) and reports any clip that still holds media.
+- `set_composition_playing` plays or pauses the composition transport through `tempocontroller/play_state` and verifies it.
+- Advanced Output over REST/WebSocket returns 404 on Arena 7.23 (macOS and Windows) and 7.29 (Windows), so those tools are hidden unless `RESOLUME_EXPERIMENTAL_TOOLS=1`. The `*_xml` tools work on the local `AdvancedOutput.xml` and are always registered.
 - WebSocket `get` waits at most 2 s for the matching reply (`reply_timed_out` says if none came); other actions are fire-and-forget.
 - If Resolume is unreachable, the error names the URL and what to check.
+
+## Resolume's built-in MCP server
+
+Since 7.26, Arena, Avenue and Wire ship their own MCP server in the `mcp` folder of the install ([Resolume's guide](https://resolume.com/support/en/mcp-servers)). Both servers talk to the same webserver and can run side by side.
+
+- Resolume describes its server as mostly for building and modifying a composition rather than for live performance. It can capture output snapshots and set parameter animation, which this server does not wrap yet.
+- It is limited to what the REST API exposes, so it cannot create or modify Advanced Output screens and slices. This server reads and edits `AdvancedOutput.xml` directly, with backup, diff and restore.
+- This server adds the show-side pieces: readiness audits, confirmation gating on destructive calls, a host allowlist, the audit log, OSC, and WebSocket parameter watching.
 
 ## Development
 
