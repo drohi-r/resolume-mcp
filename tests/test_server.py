@@ -2048,22 +2048,134 @@ async def test_remove_effect_from_clip_uses_clip_id(mock_client_factory):
     fake.request.assert_awaited_once_with("DELETE", "/composition/layers/1/clips/2/effects/video/1")
 
 
+def _fake_effect_move_client(base):
+    """Client holding four video effects under `base`, with the move endpoint behaving as Arena 7.29.0 does:
+    the body names the effect as /effects/by-id/{id}, the offset is a 0-based insert-before position in the
+    current list, no offset means the end, and an offset past the end deletes the effect."""
+    effects = [{"id": 10, "name": "Transform"}, {"id": 11, "name": "HueRotate"}, {"id": 12, "name": "InvertRGB"}, {"id": 13, "name": "Blow"}]
+    move_path = f"{base}/effects/video/move"
+
+    async def request(method, path, body=None, **kwargs):
+        if method == "GET" and path == base:
+            return {"ok": True, "status_code": 200, "body": {"video": {"effects": [dict(e) for e in effects]}}}
+        if method == "POST" and (path == move_path or path.startswith(move_path + "/")):
+            ids = [f"/effects/by-id/{e['id']}" for e in effects]
+            if body not in ids:
+                return {"ok": False, "status_code": 400, "body": "Invalid effect URI"}
+            source = ids.index(body)
+            offset = int(path[len(move_path) + 1:]) if path != move_path else len(effects)
+            effect = effects[source]
+            if offset > len(effects):
+                effects.pop(source)
+            else:
+                effects.insert(offset, effect)
+                effects.pop(source if offset > source else source + 1)
+            return {"ok": True, "status_code": 204, "path": f"/api/v1{path}"}
+        return {"ok": False, "status_code": 404, "path": f"/api/v1{path}"}
+
+    fake = MagicMock()
+    fake.request = AsyncMock(side_effect=request)
+    return fake
+
+
+def _posts(fake):
+    return [(c.args[1], c.kwargs.get("body")) for c in fake.request.await_args_list if c.args[0] == "POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("effect_index", "to_index", "expected_post", "expected_order"),
+    [
+        (2, 3, ("/move/3", "/effects/by-id/11"), ["Transform", "InvertRGB", "HueRotate", "Blow"]),
+        (2, 4, ("/move/4", "/effects/by-id/11"), ["Transform", "InvertRGB", "Blow", "HueRotate"]),
+        (4, 2, ("/move/1", "/effects/by-id/13"), ["Transform", "Blow", "HueRotate", "InvertRGB"]),
+        (3, 1, ("/move/0", "/effects/by-id/12"), ["InvertRGB", "Transform", "HueRotate", "Blow"]),
+        (2, None, ("/move", "/effects/by-id/11"), ["Transform", "InvertRGB", "Blow", "HueRotate"]),
+    ],
+)
+@patch("resolume_mcp.server._client")
+async def test_move_video_effect_lands_on_the_one_based_target(mock_client_factory, effect_index, to_index, expected_post, expected_order):
+    from resolume_mcp.server import move_video_effect
+
+    base = "/composition/layers/3/clips/1"
+    fake = _fake_effect_move_client(base)
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await move_video_effect("clip", effect_index, to_index, layer_index=3, clip_index=1))
+
+    assert _posts(fake) == [(f"{base}/effects/video{expected_post[0]}", expected_post[1])]
+    assert payload["effects_before"] == ["Transform", "HueRotate", "InvertRGB", "Blow"]
+    assert payload["effects_after"] == expected_order
+    assert payload["moved"] is True
+
+
 @pytest.mark.asyncio
 @patch("resolume_mcp.server._client")
 async def test_move_group_video_effect(mock_client_factory):
     from resolume_mcp.server import move_video_effect
 
-    fake = MagicMock()
-    fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/layergroups/2/effects/video/move"})
+    fake = _fake_effect_move_client("/composition/layergroups/2")
     mock_client_factory.return_value = fake
 
-    payload = json.loads(await move_video_effect("group", '{"from":1,"to":0}', group_index=2))
-    assert payload["path"] == "/api/v1/composition/layergroups/2/effects/video/move"
-    fake.request.assert_awaited_once_with(
-        "POST",
-        "/composition/layergroups/2/effects/video/move",
-        body={"from": 1, "to": 0},
-    )
+    payload = json.loads(await move_video_effect("group", 4, 2, group_index=2))
+
+    assert _posts(fake) == [("/composition/layergroups/2/effects/video/move/1", "/effects/by-id/13")]
+    assert payload["moved"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("effect_index", "to_index", "error"), [(2, 5, ValueError), (2, 0, ValueError), (5, 1, IndexError), (0, 1, IndexError)])
+@patch("resolume_mcp.server._client")
+async def test_move_video_effect_rejects_out_of_range_without_posting(mock_client_factory, effect_index, to_index, error):
+    """Arena deletes an effect moved to an offset past the end, so a bad target must never reach it."""
+    from resolume_mcp.server import move_video_effect
+
+    fake = _fake_effect_move_client("/composition/layers/3/clips/1")
+    mock_client_factory.return_value = fake
+
+    with pytest.raises(error):
+        await move_video_effect("clip", effect_index, to_index, layer_index=3, clip_index=1)
+    assert _posts(fake) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("effect_index", "to_index"), [(2, 2), (4, None)])
+@patch("resolume_mcp.server._client")
+async def test_move_video_effect_already_in_place_does_nothing(mock_client_factory, effect_index, to_index):
+    from resolume_mcp.server import move_video_effect
+
+    fake = _fake_effect_move_client("/composition/layers/3/clips/1")
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await move_video_effect("clip", effect_index, to_index, layer_index=3, clip_index=1))
+
+    assert _posts(fake) == []
+    assert payload["moved"] is False
+    assert payload["effects_after"] == payload["effects_before"]
+
+
+@pytest.mark.asyncio
+@patch("resolume_mcp.server._REREAD_DELAY_S", 0)
+@patch("resolume_mcp.server._client")
+async def test_move_video_effect_reports_when_arena_does_not_move_it(mock_client_factory):
+    from resolume_mcp.server import move_video_effect
+
+    fake = _fake_effect_move_client("/composition/layers/3/clips/1")
+    inner = fake.request.side_effect
+
+    async def request(method, path, body=None, **kwargs):
+        if method == "POST":
+            return {"ok": False, "status_code": 400, "body": "Invalid effect URI"}
+        return await inner(method, path, body=body, **kwargs)
+
+    fake.request = AsyncMock(side_effect=request)
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await move_video_effect("clip", 2, 3, layer_index=3, clip_index=1))
+
+    assert payload["moved"] is False
+    assert payload["response"]["status_code"] == 400
+    assert payload["effects_after"] == ["Transform", "HueRotate", "InvertRGB", "Blow"]
 
 
 @pytest.mark.asyncio
@@ -3051,7 +3163,7 @@ async def test_clear_composition_clears_every_layer(mock_client_factory):
 
 
 @pytest.mark.asyncio
-@patch("resolume_mcp.server._CLEAR_VERIFY_DELAY_S", 0)
+@patch("resolume_mcp.server._REREAD_DELAY_S", 0)
 @patch("resolume_mcp.server._client")
 async def test_clear_composition_reports_media_left_behind(mock_client_factory):
     from resolume_mcp.server import clear_composition

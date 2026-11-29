@@ -227,7 +227,7 @@ def _effect_scope_path(scope: str, index: int | None = None, *, layer_index: int
     raise ValueError("scope must be one of: composition, layer, selected-layer, group, selected-group, clip, selected-clip.")
 
 
-def _extract_effect_from_scope_payload(payload: Any, effect_kind: str, effect_index: int) -> dict[str, Any]:
+def _scope_effects(payload: Any, effect_kind: str) -> list[Any]:
     body = _extract_body(payload)
     if not isinstance(body, dict):
         raise ValueError("REST payload body must be a JSON object to resolve an effect.")
@@ -239,6 +239,15 @@ def _extract_effect_from_scope_payload(payload: Any, effect_kind: str, effect_in
     effects = kind_node.get("effects")
     if not isinstance(effects, list):
         raise ValueError(f"Scope payload does not expose an '{effect_kind}.effects' list.")
+    return effects
+
+
+def _effect_labels(effects: list[Any]) -> list[Any]:
+    return [effect.get("display_name") or effect.get("name") if isinstance(effect, dict) else None for effect in effects]
+
+
+def _extract_effect_from_scope_payload(payload: Any, effect_kind: str, effect_index: int) -> dict[str, Any]:
+    effects = _scope_effects(payload, effect_kind)
 
     if effect_index < 1 or effect_index > len(effects):
         raise IndexError(f"effect_index {effect_index} is out of range for the current {effect_kind} effects list.")
@@ -635,8 +644,8 @@ def _clip_material_state_from_clip_body(clip_body: Any, *, payload: Any) -> dict
     }
 
 
-_CLEAR_VERIFY_ATTEMPTS = 4
-_CLEAR_VERIFY_DELAY_S = 0.2
+_REREAD_ATTEMPTS = 4
+_REREAD_DELAY_S = 0.2
 
 
 def _clips_with_media(composition_payload: Any) -> dict[str, Any]:
@@ -3205,10 +3214,10 @@ async def clear_composition(confirm_destructive: bool = False) -> str:
         response = await client.request("POST", f"/composition/layers/{layer_index}/clearclips")
         layers.append({"layer_index": layer_index, "ok": bool(response.get("ok")), "status_code": response.get("status_code")})
     after = _clips_with_media(await client.request("GET", "/composition"))
-    for _ in range(_CLEAR_VERIFY_ATTEMPTS - 1):
+    for _ in range(_REREAD_ATTEMPTS - 1):
         if not after["clips"]:
             break
-        await asyncio.sleep(_CLEAR_VERIFY_DELAY_S)
+        await asyncio.sleep(_REREAD_DELAY_S)
         after = _clips_with_media(await client.request("GET", "/composition"))
     cleared = not after["clips"]
     return _json_response(
@@ -3628,21 +3637,58 @@ async def get_effect(
 @_tool(_WRITE)
 async def move_video_effect(
     scope: str,
-    body_json: str,
+    effect_index: int,
+    to_index: int | None = None,
     *,
-    effect_index: int | None = None,
     layer_index: int | None = None,
     group_index: int | None = None,
     clip_index: int | None = None,
 ) -> str:
-    """Move a video effect; body_json (JSON object) is passed to effects/video/move. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
-    body = _optional_json_object(body_json, field_name="body_json")
+    """Reorder a video effect within its chain: the effect at effect_index (1-based, the same numbering get_effect uses) ends up at position to_index (1-based), or last when to_index is omitted. Reads the chain first, rejects out-of-range positions, and reports effects_before, effects_after and moved. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    client = _client()
     base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
+    scope_payload = await client.request("GET", base)
+    effects = _scope_effects(scope_payload, "video")
+    effect = _extract_effect_from_scope_payload(scope_payload, "video", effect_index)
+    count = len(effects)
+    # Arena deletes an effect that is moved to an offset past the end, so the target is checked here.
+    if to_index is not None and not 1 <= to_index <= count:
+        raise ValueError(f"to_index {to_index} is out of range; this scope has {count} video effects (1-based).")
+    target = count if to_index is None else to_index
+    before = _effect_labels(effects)
+    request = {"scope_path": base, "effect_index": effect_index, "to_index": target}
+    if target == effect_index:
+        return _json_response({"request": request, "response": None, "effects_before": before, "effects_after": before, "moved": False, "note": "The effect is already at that position."})
+    if effect.get("id") is None:
+        raise ValueError("The effect has no id in the REST payload, so it cannot be addressed for a move.")
+
     path = f"{base}/effects/video/move"
-    if effect_index is not None:
-        path = f"{path}/{effect_index}"
-    result = await _client().request("POST", path, body=body)
-    return _json_response(result)
+    if to_index is not None:
+        # The offset is a 0-based insert-before position in the current chain, counted before the effect is taken out.
+        path = f"{path}/{target - 1 if target < effect_index else target}"
+    response = await client.request("POST", path, body=f"/effects/by-id/{effect['id']}")
+
+    expected = [item for item in effects if item is not effect]
+    expected.insert(target - 1, effect)
+    expected_ids = [item.get("id") for item in expected]
+    after = effects
+    for attempt in range(_REREAD_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(_REREAD_DELAY_S)
+        after = _scope_effects(await client.request("GET", base), "video")
+        if [item.get("id") for item in after] == expected_ids or not response.get("ok"):
+            break
+    moved = [item.get("id") for item in after] == expected_ids
+    return _json_response(
+        {
+            "request": {**request, "path": path},
+            "response": response,
+            "effects_before": before,
+            "effects_after": _effect_labels(after),
+            "moved": moved,
+            "note": None if moved else "The effect chain is not in the requested order after the move; see 'response' and 'effects_after'.",
+        }
+    )
 
 
 @_tool(_WRITE)
