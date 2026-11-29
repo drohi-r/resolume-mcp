@@ -134,3 +134,19 @@ Run of `scripts/live_probe.py --write-checks` against the AvoidRafa Live composi
 - Columns expose `selected` in their payload (`/composition/columns/{n}` and the embedded `/composition` columns), so column selection can be read back.
 - Still `404`, same as the macOS build: the `/composition/layers`, `/composition/columns`, `/composition/layergroups` and `/composition/layers/1/clips` collections, and the Advanced Output candidates `/advancedoutput`, `/advancedoutput/screens`, `/output`, `/screens`.
 - Inconclusive here: `/composition/layergroups/selected` and `/composition/layergroups/1/columns/1` returned `404`, but this composition has no layer groups; `/composition/layers/1/clips/active` returned `404`, but no clip was playing.
+
+## Windows, Arena 7.29.0 (2026-11-29)
+
+Run of `scripts/live_probe.py --write-checks` plus a tool sweep against a blank untitled composition (3 layers, nothing playing; a scratch layer was bypassed while a clip played, everything was restored, nothing was saved). The `swagger.yaml` Arena ships in `rest/docs/` was also compared with the paths the server uses.
+
+- Unchanged from 7.23.2: all REST reads, WebSocket `get` / watch / `set` with id-matched replies, selection through REST `POST <path>/select`, clip open / connect / clear, BPM, bypass and opacity.
+- Still `404`: the `/composition/layers`, `/composition/columns`, `/composition/layergroups`, `/composition/decks` and `/composition/layers/1/clips` collections, and every Advanced Output candidate (`/advancedoutput`, `/advancedoutput/screens`, `/output`, `/screens`). Advanced Output is not in the shipped spec either.
+- Resolved from the 7.23.2 run: `/composition/layers/{n}/clips/active` returns `200` while a clip is connected on that layer, and `/composition/layergroups/selected`, `/composition/layergroups/{g}` and `/composition/layergroups/{g}/columns/{c}` (read, `connect`, `select`) return `200` / `204` once a group exists. Their earlier `404` meant nothing was playing and there were no groups.
+- Effects are addressed by a 0-based offset in the path. On a clip with `Transform` and `Hue Rotate`, `effects/video/0/set-display-name` renames `Transform`, `effects/video/1` deletes `Hue Rotate`, and offset `2` is `404`. `remove_effect` and `rename_effect` keep a 1-based `effect_index` (matching `get_effect`) and subtract one on the wire.
+- `set-display-name` takes the name as `text/plain`. A JSON object body is stored verbatim as the display name.
+- `effects/video/add/{offset}` inserts at the 0-based offset (`0` puts the effect before `Transform`). An offset past the end returns `204` and adds nothing. `add_effect` passes its `effect_index` through as that raw offset.
+- There is no `/composition/clear` route: `GET` returns the route-not-found `404`, while POST-only routes such as `/composition/disconnect-all` return `405`, and the path is not in the shipped spec. `clear_composition` now posts `clearclips` to every layer and verifies from `/composition`.
+- Composition transport is `tempocontroller/play_state`, a `ParamChoice` of `Play`, `Pause`, `Stop`. A WebSocket `set` round trip `Play -> Pause -> Play` verified by REST read-back. There is no `transport/playing` on the composition. `set_composition_playing` now sets `play_state`.
+- `/composition/save`, `/composition/open`, `/composition/new` and `/composition/action` (undo / redo) answer `GET` with `405`, so the routes exist on this build. They were not posted to.
+- New in the REST API since 7.26 and not wrapped by named tools yet: `/composition/monitors` with PNG / JPEG snapshots (a `200` JPEG was read back), `/composition/action`, `/parameter/by-id/{id}/phase-source`, clip / column swap, merge and insert-move, layer `move` and `remove-from-group`, `copy-effects`.
+- The Advanced Output XML readers still parse `Preferences/AdvancedOutput.xml`, but that file was last written by 7.23.2. A file saved by 7.29 has not been checked.

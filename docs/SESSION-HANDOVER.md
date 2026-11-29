@@ -8,8 +8,8 @@ This file is the current internal handoff snapshot for the public `resolume-mcp`
 
 - Repo path: wherever this repo is cloned (e.g. `C:\Users\<user>\resolume-mcp` on the Windows media servers)
 - Project type: private MCP server for Resolume Arena/Avenue
-- Validation status: `293 passed` (2026-10-12, Windows)
-- Windows live probe: `scripts/live_probe.py --write-checks` passed on Arena 7.23.2 on 2026-10-12; findings are in `docs/LIVE-VALIDATION.md`
+- Validation status: `300 passed` (2026-11-29, Windows)
+- Windows live probe: `scripts/live_probe.py --write-checks` passed on Arena 7.23.2 on 2026-10-12 and on Arena 7.29.0 on 2026-11-29; findings are in `docs/LIVE-VALIDATION.md`
 - Live validation: local Resolume instance confirmed reachable on `127.0.0.1:8080`
 - Validation environment: macOS laptop
 - Intended deployment environment: Windows media servers
@@ -53,7 +53,7 @@ This file is the current internal handoff snapshot for the public `resolume-mcp`
   - batch layer/column/clip selection helpers
   - selected layer and selected clip readers
   - BPM control
-  - composition transport control kept build-dependent because `transport/playing` was not exposed in the validated REST payload
+  - composition transport control through `tempocontroller/play_state` (verified on Arena 7.29.0); skipped on builds without it
   - clip trigger/disconnect helpers
   - selected clip trigger/disconnect helpers
   - batch clip trigger/disconnect helpers
@@ -128,7 +128,12 @@ This file is the current internal handoff snapshot for the public `resolume-mcp`
 1. Re-validate all Advanced Output wrappers against a build/control path that actually exposes Advanced Output.
 2. Decide whether to add controlled XML write/import helpers after confirming safe reload behavior.
 3. Add startup examples for the eventual MCP host/client integration path.
-4. Re-validate the selected-group, group-column and active-clip paths on a composition that has layer groups and a playing clip. On Windows Arena 7.23.2 they returned `404`, but the composition tested had no groups and nothing playing.
+4. Done on Arena 7.29.0 (2026-11-29): the selected-group, group-column and active-clip paths work once a group exists and a clip is connected; `404` only means there is nothing there.
+
+### Open after the Arena 7.29.0 check (2026-11-29)
+
+- Wrap the REST surface added in Arena 7.26: monitor snapshots (`/composition/monitors`), undo/redo (`/composition/action`), parameter animation (`/parameter/by-id/{id}/phase-source`), and swap/merge/move for clips, columns and layers.
+- `move_video_effect` sends its body as a JSON object, but Arena 7.29 expects the effect path as `text/plain` (e.g. `/composition/layers/1/effects/video/2`). Not yet verified or fixed.
 
 ### Gaps found in the AvoidRafa show sessions (Arena 7.23.2, Sep–Oct 2026)
 

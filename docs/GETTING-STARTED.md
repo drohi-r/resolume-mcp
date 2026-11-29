@@ -125,7 +125,7 @@ Each of these appends one line to the audit log (`get_server_config` shows `audi
 
 Notes:
 
-- On the validated local Resolume 7 build used for this repo, `set_composition_playing` is treated as build-dependent because composition transport was not exposed in the REST payload.
+- `set_composition_playing` sets `tempocontroller/play_state` (`Play` or `Pause`), verified on Arena 7.29.0. On a build whose composition payload has no `play_state` it returns `skipped`.
 - On that same build, Advanced Output HTTP endpoints returned `404`, so output helpers should be treated as experimental until your target machine exposes them.
 - On that same build, Advanced Output is persisted to XML under `~/Documents/Resolume Arena/Preferences`, and the repo now has read-only XML tools for that surface.
 - The above XML path finding was validated on macOS only. Windows deployment paths should be treated as host-specific configuration, not assumed to match the macOS defaults.

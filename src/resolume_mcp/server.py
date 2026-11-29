@@ -195,6 +195,13 @@ def _effect_kind_path(effect_kind: str) -> str:
     return normalized
 
 
+def _effect_offset(effect_index: int) -> int:
+    """Tools take a 1-based effect_index like every other index; Arena's effect paths take a 0-based offset."""
+    if effect_index < 1:
+        raise ValueError("effect_index is 1-based; the first effect is 1.")
+    return effect_index - 1
+
+
 def _effect_scope_path(scope: str, index: int | None = None, *, layer_index: int | None = None, clip_index: int | None = None) -> str:
     normalized = (scope or "").strip().lower()
     if normalized == "composition":
@@ -628,6 +635,24 @@ def _clip_material_state_from_clip_body(clip_body: Any, *, payload: Any) -> dict
     }
 
 
+_CLEAR_VERIFY_ATTEMPTS = 4
+_CLEAR_VERIFY_DELAY_S = 0.2
+
+
+def _clips_with_media(composition_payload: Any) -> dict[str, Any]:
+    """Layer count plus every clip slot in a /composition payload that is not Empty."""
+    body = _extract_body(composition_payload)
+    layers = body.get("layers") if isinstance(body, dict) else None
+    if not isinstance(layers, list):
+        raise ValueError("Composition payload does not expose a 'layers' list.")
+    clips = []
+    for layer_index, layer in enumerate(layers, start=1):
+        for clip_index, clip in enumerate(layer.get("clips") or [], start=1):
+            if (clip.get("connected") or {}).get("value") != "Empty":
+                clips.append({"layer_index": layer_index, "clip_index": clip_index, "name": (clip.get("name") or {}).get("value")})
+    return {"layer_count": len(layers), "clips": clips}
+
+
 def _clip_material_state_cleared(state: dict[str, Any]) -> bool:
     return state["connected"] == "Empty" and not state["name"] and not state["has_video"] and not state["has_audio"]
 
@@ -897,7 +922,7 @@ mcp = FastMCP(
         "confirm with the operator first during a live show. "
         "Start with get_composition_summary (compact) or wait_for_resolume after launching Arena; prefer named tools over the generic "
         "rest_*/websocket_*/osc_send tools. The *_xml tools work on the local AdvancedOutput.xml; Advanced Output over "
-        "REST/WebSocket returns 404 on Arena 7.23, so those tools (plus the unsubscribe_* no-ops and deck prep placeholders) "
+        "REST/WebSocket returns 404 on Arena 7.23 and 7.29, so those tools (plus the unsubscribe_* no-ops and deck prep placeholders) "
         "are only registered with RESOLUME_EXPERIMENTAL_TOOLS=1. Every write or destructive call is appended to a JSONL "
         "audit log (path in get_server_config; RESOLUME_AUDIT_LOG=off disables it)."
     ),
@@ -1205,7 +1230,7 @@ async def open_composition(body_json: str = "", confirm_destructive: bool = Fals
 
 @_tool(_WRITE)
 async def save_composition(body_json: str = "") -> str:
-    """Save the current composition via /composition/save. Arena 7.23 has no such endpoint (404); the result then says to save in Arena with Ctrl+S."""
+    """Save the current composition via /composition/save. Arena 7.29 has the endpoint; 7.23 does not (404), and the result then says to save in Arena with Ctrl+S."""
     body = _optional_json_object(body_json, field_name="body_json")
     result = await _client().request("POST", "/composition/save", body=body)
     return _json_response(_with_missing_endpoint_note(result, "Save from Arena itself (Ctrl+S or File > Save)."))
@@ -1627,7 +1652,7 @@ async def get_selected_layer() -> str:
 
 @_tool(_READ_ONLY)
 async def get_selected_group() -> str:
-    """Raw REST payload for the selected layer group. Returned 404 on the validated build."""
+    """Raw REST payload for the selected layer group. 404 when no group is selected."""
     result = await _client().request("GET", "/composition/layergroups/selected")
     return _json_response(result)
 
@@ -2215,7 +2240,7 @@ async def get_clip(layer_index: int, clip_index: int) -> str:
 
 @_tool(_READ_ONLY)
 async def get_active_clip(layer_index: int) -> str:
-    """The connected clip on a layer. Returned 404 on the validated build; use list_clips and check 'connected'."""
+    """The connected clip on a layer. 404 when nothing is connected on that layer."""
     result = await _client().request("GET", f"/composition/layers/{layer_index}/clips/active")
     return _json_response(result)
 
@@ -2882,7 +2907,7 @@ async def prepare_multiple_output_screens(
 
 @_tool(_READ_ONLY)
 async def audit_show_readiness() -> str:
-    """Composition audit plus Advanced Output screen audits in one call, with a total finding count. The output part needs Advanced Output over HTTP (404 on Arena 7.23, which then contributes no findings)."""
+    """Composition audit plus Advanced Output screen audits in one call, with a total finding count. The output part needs Advanced Output over HTTP (404 on Arena 7.23 and 7.29, which then contributes no findings)."""
     composition = json.loads(await audit_composition())
     output = json.loads(await audit_all_output_screens())
     return _json_response(
@@ -3049,21 +3074,21 @@ async def disconnect_column(column_index: int, confirm_destructive: bool = False
 
 @_tool(_READ_ONLY)
 async def get_group_column(group_index: int, column_index: int) -> str:
-    """Read a group column. Returned 404 on the validated build."""
+    """Read a group column (1-based group_index and column_index). 404 when the group does not exist."""
     result = await _client().request("GET", f"/composition/layergroups/{group_index}/columns/{column_index}")
     return _json_response(result)
 
 
 @_tool(_WRITE)
 async def trigger_group_column(group_index: int, column_index: int) -> str:
-    """Trigger a column within one group. Returned 404 on the validated build."""
+    """Trigger a column within one group (1-based group_index and column_index). 404 when the group does not exist."""
     result = await _client().request("POST", f"/composition/layergroups/{group_index}/columns/{column_index}/connect")
     return _json_response(result)
 
 
 @_tool(_WRITE)
 async def select_group_column(group_index: int, column_index: int) -> str:
-    """Select a column within one group. Returned 404 on the validated build."""
+    """Select a column within one group (1-based group_index and column_index). 404 when the group does not exist."""
     result = await _client().request("POST", f"/composition/layergroups/{group_index}/columns/{column_index}/select")
     return _json_response(result)
 
@@ -3170,11 +3195,35 @@ async def clear_selected_layer_clips(confirm_destructive: bool = False) -> str:
 
 @_tool(_DESTRUCTIVE)
 async def clear_composition(confirm_destructive: bool = False) -> str:
-    """Clear all media from the entire composition. Destructive: without confirm_destructive=True it only returns a confirmation request."""
+    """Clear all media from every layer of the current deck and verify the slots emptied. Arena has no /composition/clear endpoint, so this runs clearclips layer by layer; layers, columns and effects stay. Destructive: without confirm_destructive=True it only returns a confirmation request."""
     if not confirm_destructive:
         return _confirmation_required("clear_composition", "This will clear the ENTIRE composition, removing all media from all layers. Re-call with confirm_destructive=True to proceed.")
-    result = await _client().request("POST", "/composition/clear")
-    return _json_response(result)
+    client = _client()
+    before = _clips_with_media(await client.request("GET", "/composition"))
+    layers = []
+    for layer_index in range(1, before["layer_count"] + 1):
+        response = await client.request("POST", f"/composition/layers/{layer_index}/clearclips")
+        layers.append({"layer_index": layer_index, "ok": bool(response.get("ok")), "status_code": response.get("status_code")})
+    after = _clips_with_media(await client.request("GET", "/composition"))
+    for _ in range(_CLEAR_VERIFY_ATTEMPTS - 1):
+        if not after["clips"]:
+            break
+        await asyncio.sleep(_CLEAR_VERIFY_DELAY_S)
+        after = _clips_with_media(await client.request("GET", "/composition"))
+    cleared = not after["clips"]
+    return _json_response(
+        {
+            "action": "clear_composition",
+            "method": "layer clearclips",
+            "layer_count": before["layer_count"],
+            "layers": layers,
+            "clips_with_media_before": len(before["clips"]),
+            "clips_with_media_after": len(after["clips"]),
+            "remaining": after["clips"],
+            "cleared": cleared,
+            "note": None if cleared else "Some clips still hold media after clearclips on every layer; see 'remaining' and the per-layer status in 'layers'.",
+        }
+    )
 
 
 @_tool(_WRITE)
@@ -3208,7 +3257,7 @@ async def duplicate_selected_layer(body_json: str = "") -> str:
 
 @_tool(_WRITE)
 async def duplicate_selected_group(body_json: str = "") -> str:
-    """Duplicate the selected layer group. Selected-group endpoints returned 404 on the validated build."""
+    """Duplicate the selected layer group. 404 when no group is selected."""
     body = _optional_json_object(body_json, field_name="body_json")
     result = await _client().request("POST", "/composition/layergroups/selected/duplicate", body=body)
     return _json_response(result)
@@ -3424,15 +3473,15 @@ async def set_composition_bpm(bpm: float) -> str:
 
 @_tool(_WRITE)
 async def set_composition_playing(playing: bool = True) -> str:
-    """Set composition transport playing. The validated build does not expose transport/playing, so this usually returns skipped."""
+    """Play (True) or pause (False) the composition transport clock, which drives every clip transport and animation. Sets tempocontroller/play_state and verifies by REST read-back; use set_composition_parameter with 'Stop' to stop instead of pause. Returns skipped on a build whose payload has no play_state."""
     client = _client()
     try:
         result = await _parameter_action(
             client,
             action="set",
             rest_path="/composition",
-            parameter_suffix="transport/playing",
-            value=playing,
+            parameter_suffix="tempocontroller/play_state",
+            value="Play" if playing else "Pause",
         )
     except ValueError as exc:
         result = {
@@ -3440,7 +3489,7 @@ async def set_composition_playing(playing: bool = True) -> str:
             "skipped": True,
             "requested_value": playing,
             "reason": str(exc),
-            "note": "Composition transport/playing is not live-verified on this Resolume build.",
+            "note": "This Resolume build does not expose tempocontroller/play_state in the composition payload.",
         }
     return _json_response(result)
 
@@ -3500,7 +3549,7 @@ async def add_effect(
     group_index: int | None = None,
     clip_index: int | None = None,
 ) -> str:
-    """Add an effect by URI using its display name, e.g. 'effect:///video/AR IMAG' (encoded automatically); effect_kind is audio or video. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    """Add an effect by URI using its display name, e.g. 'effect:///video/AR IMAG' (encoded automatically); effect_kind is audio or video. Appends by default; effect_index here is Arena's raw 0-based insert offset (0 = first, unlike the 1-based effect_index of get/remove/rename_effect), and an offset past the end adds nothing while still returning 204. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
     base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
     kind = _effect_kind_path(effect_kind)
     path = f"{base}/effects/{kind}/add"
@@ -3524,12 +3573,13 @@ async def remove_effect(
     clip_index: int | None = None,
     confirm_destructive: bool = False,
 ) -> str:
-    """Remove the effect at effect_index (1-based). scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs). Destructive: without confirm_destructive=True it only returns a confirmation request."""
+    """Remove the effect at effect_index (1-based, the same numbering get_effect uses; on video the built-in Transform is 1). scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs). Destructive: without confirm_destructive=True it only returns a confirmation request."""
+    offset = _effect_offset(effect_index)
     if not confirm_destructive:
         return _confirmation_required("remove_effect", f"This will remove effect at index {effect_index} from {scope}. Re-call with confirm_destructive=True to proceed.")
     base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
     kind = _effect_kind_path(effect_kind)
-    path = f"{base}/effects/{kind}/{effect_index}"
+    path = f"{base}/effects/{kind}/{offset}"
     result = await _client().request("DELETE", path)
     return _json_response(result)
 
@@ -3606,13 +3656,15 @@ async def rename_effect(
     group_index: int | None = None,
     clip_index: int | None = None,
 ) -> str:
-    """Set an effect's display name. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    """Set the display name of the effect at effect_index (1-based, the same numbering get_effect uses). scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    offset = _effect_offset(effect_index)
     base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
     kind = _effect_kind_path(effect_kind)
+    # Arena takes the name as text/plain; a JSON object would become the literal display name.
     result = await _client().request(
         "POST",
-        f"{base}/effects/{kind}/{effect_index}/set-display-name",
-        body={"displayName": display_name},
+        f"{base}/effects/{kind}/{offset}/set-display-name",
+        body=display_name,
     )
     return _json_response(result)
 

@@ -2026,12 +2026,12 @@ async def test_remove_effect_from_composition(mock_client_factory):
     from resolume_mcp.server import remove_effect
 
     fake = MagicMock()
-    fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/effects/video/1"})
+    fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/effects/video/0"})
     mock_client_factory.return_value = fake
 
     payload = json.loads(await remove_effect("composition", "video", 1, confirm_destructive=True))
-    assert payload["path"] == "/api/v1/composition/effects/video/1"
-    fake.request.assert_awaited_once_with("DELETE", "/composition/effects/video/1")
+    assert payload["path"] == "/api/v1/composition/effects/video/0"
+    fake.request.assert_awaited_once_with("DELETE", "/composition/effects/video/0")
 
 
 @pytest.mark.asyncio
@@ -2043,7 +2043,7 @@ async def test_remove_effect_from_clip_uses_clip_id(mock_client_factory):
     fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/layers/1/clips/2/effects/video/1"})
     mock_client_factory.return_value = fake
 
-    payload = json.loads(await remove_effect("clip", "video", 1, layer_index=1, clip_index=2, confirm_destructive=True))
+    payload = json.loads(await remove_effect("clip", "video", 2, layer_index=1, clip_index=2, confirm_destructive=True))
     assert payload["path"] == "/api/v1/composition/layers/1/clips/2/effects/video/1"
     fake.request.assert_awaited_once_with("DELETE", "/composition/layers/1/clips/2/effects/video/1")
 
@@ -2075,8 +2075,10 @@ async def test_rename_composition_effect(mock_client_factory):
     fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/effects/video/1/set-display-name"})
     mock_client_factory.return_value = fake
 
-    payload = json.loads(await rename_effect("composition", "video", 1, "Glow FX"))
+    payload = json.loads(await rename_effect("composition", "video", 2, "Glow FX"))
     assert payload["path"] == "/api/v1/composition/effects/video/1/set-display-name"
+    # 1-based effect_index 2 is Arena offset 1, and the name goes out as plain text, not a JSON object.
+    fake.request.assert_awaited_once_with("POST", "/composition/effects/video/1/set-display-name", body="Glow FX")
 
 
 @pytest.mark.asyncio
@@ -2981,3 +2983,133 @@ async def test_disconnect_column_does_not_claim_success_when_state_is_unreadable
     assert payload["playing_layers_after"] is None
     assert payload["cleared_layers"] == []
     assert "could not be read" in payload["note"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["remove_effect", "rename_effect"])
+@patch("resolume_mcp.server._client")
+async def test_effect_index_below_one_is_rejected(mock_client_factory, tool_name):
+    import resolume_mcp.server as server
+
+    fake = MagicMock()
+    fake.request = AsyncMock()
+    mock_client_factory.return_value = fake
+
+    with pytest.raises(ValueError, match="1-based"):
+        if tool_name == "remove_effect":
+            await server.remove_effect("composition", "video", 0, confirm_destructive=True)
+        else:
+            await server.rename_effect("composition", "video", 0, "Glow FX")
+    fake.request.assert_not_awaited()
+
+
+def _fake_composition_client(layers):
+    """Client whose composition holds `layers` (lists of clip names, None = empty slot); clearclips empties a layer."""
+    state = [list(clips) for clips in layers]
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "/composition":
+            return {
+                "ok": True,
+                "status_code": 200,
+                "body": {
+                    "layers": [
+                        {"clips": [{"name": {"value": name or ""}, "connected": {"value": "Disconnected" if name else "Empty"}} for name in clips]}
+                        for clips in state
+                    ]
+                },
+            }
+        if method == "POST" and path.endswith("/clearclips"):
+            layer_index = int(path.split("/")[3])
+            state[layer_index - 1] = [None for _ in state[layer_index - 1]]
+            return {"ok": True, "status_code": 204, "path": f"/api/v1{path}"}
+        return {"ok": False, "status_code": 404, "path": f"/api/v1{path}"}
+
+    fake = MagicMock()
+    fake.request = AsyncMock(side_effect=request)
+    return fake
+
+
+@pytest.mark.asyncio
+@patch("resolume_mcp.server._client")
+async def test_clear_composition_clears_every_layer(mock_client_factory):
+    """Arena has no /composition/clear endpoint, so the tool clears layer by layer and verifies the result."""
+    from resolume_mcp.server import clear_composition
+
+    fake = _fake_composition_client([["a.mov", None], [None, None], ["b.mov", "c.mov"]])
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await clear_composition(confirm_destructive=True))
+
+    posts = [c.args[1] for c in fake.request.await_args_list if c.args[0] == "POST"]
+    assert posts == [f"/composition/layers/{n}/clearclips" for n in (1, 2, 3)]
+    assert payload["layer_count"] == 3
+    assert payload["clips_with_media_before"] == 3
+    assert payload["clips_with_media_after"] == 0
+    assert payload["cleared"] is True
+    assert payload["note"] is None
+
+
+@pytest.mark.asyncio
+@patch("resolume_mcp.server._CLEAR_VERIFY_DELAY_S", 0)
+@patch("resolume_mcp.server._client")
+async def test_clear_composition_reports_media_left_behind(mock_client_factory):
+    from resolume_mcp.server import clear_composition
+
+    fake = _fake_composition_client([["a.mov"], ["b.mov"]])
+    inner = fake.request.side_effect
+
+    async def request(method, path, **kwargs):
+        if method == "POST" and path == "/composition/layers/2/clearclips":
+            return {"ok": False, "status_code": 500, "path": f"/api/v1{path}"}
+        return await inner(method, path, **kwargs)
+
+    fake.request = AsyncMock(side_effect=request)
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await clear_composition(confirm_destructive=True))
+
+    assert payload["cleared"] is False
+    assert payload["clips_with_media_after"] == 1
+    assert payload["remaining"] == [{"layer_index": 2, "clip_index": 1, "name": "b.mov"}]
+    assert payload["layers"][1]["ok"] is False
+    assert "still hold media" in payload["note"]
+
+
+def _fake_transport_client(initial="Play"):
+    state = {"value": initial}
+
+    async def request(method, path, **kwargs):
+        options = ["Play", "Pause", "Stop"]
+        return {
+            "ok": True,
+            "body": {"tempocontroller": {"play_state": {"id": 77, "valuetype": "ParamChoice", "value": state["value"], "index": options.index(state["value"]), "options": options}}},
+        }
+
+    async def websocket_action(action, parameter, value=None, **kwargs):
+        state["value"] = value
+        return {"ok": True}
+
+    fake = MagicMock()
+    fake.request = AsyncMock(side_effect=request)
+    fake.websocket_action = AsyncMock(side_effect=websocket_action)
+    return fake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("playing", "initial", "expected"), [(False, "Play", "Pause"), (True, "Pause", "Play")])
+@patch("resolume_mcp.server._client")
+async def test_set_composition_playing_sets_tempocontroller_play_state(mock_client_factory, playing, initial, expected):
+    """Composition transport lives at tempocontroller/play_state (Play/Pause/Stop), not transport/playing."""
+    from resolume_mcp.server import set_composition_playing
+
+    fake = _fake_transport_client(initial)
+    mock_client_factory.return_value = fake
+
+    payload = json.loads(await set_composition_playing(playing))
+
+    fake.websocket_action.assert_awaited_once_with("set", "/parameter/by-id/77", value=expected)
+    assert payload["value_before"] == initial
+    assert payload["value_after"] == expected
+    assert payload["verified"] is True
+    assert "skipped" not in payload
