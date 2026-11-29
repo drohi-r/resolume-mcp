@@ -8,12 +8,13 @@ import json
 import logging
 import math
 import posixpath
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse, urlsplit
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 from .advanced_output_xml import (
@@ -87,6 +88,10 @@ def _destructive_reason(verb: str, path: str, value: Any = None) -> str | None:
         return "This closes a deck."
     if last == "connect" and value is False:
         return "connect with false disconnects live content."
+    if segments == ["composition", "action"]:
+        return "Undo and redo act on Arena's shared undo stack and cannot be previewed."
+    if last == "merge":
+        return "merge replaces tracks the target clip already has."
     return None
 
 
@@ -932,8 +937,10 @@ mcp = FastMCP(
         "Start with get_composition_summary (compact) or wait_for_resolume after launching Arena; prefer named tools over the generic "
         "rest_*/websocket_*/osc_send tools. The *_xml tools work on the local AdvancedOutput.xml; Advanced Output over "
         "REST/WebSocket returns 404 on Arena 7.23 and 7.29, so those tools (plus the unsubscribe_* no-ops and deck prep placeholders) "
-        "are only registered with RESOLUME_EXPERIMENTAL_TOOLS=1. Every write or destructive call is appended to a JSONL "
-        "audit log (path in get_server_config; RESOLUME_AUDIT_LOG=off disables it)."
+        "are only registered with RESOLUME_EXPERIMENTAL_TOOLS=1. get_monitor_snapshot returns an image of what a monitor "
+        "is rendering ('Preview' shows the selected clip without putting it on the output). undo and redo act on Arena's "
+        "undo stack, which is shared with the operator and cannot be previewed. Every write or destructive call is appended "
+        "to a JSONL audit log (path in get_server_config; RESOLUME_AUDIT_LOG=off disables it)."
     ),
 )
 
@@ -2161,10 +2168,10 @@ async def add_layer_to_group(group_index: int, body_json: str = "") -> str:
 
 
 @_tool(_WRITE)
-async def move_layer_to_group(group_index: int, body_json: str) -> str:
-    """Move a layer into a group; body_json (JSON object) is passed to /move-layer."""
-    body = _optional_json_object(body_json, field_name="body_json")
-    result = await _client().request("POST", f"/composition/layergroups/{group_index}/move-layer", body=body)
+async def move_layer_to_group(group_index: int, layer_index: int) -> str:
+    """Move an existing layer (1-based layer_index in the layer list) to the end of a layer group (1-based group_index). Use remove_layer_from_group to take it out again."""
+    # Arena takes the layer as a text/plain path; a JSON object is rejected with 400 "Unknown object URL".
+    result = await _client().request("POST", f"/composition/layergroups/{group_index}/move-layer", body=f"/composition/layers/{layer_index}")
     return _json_response(result)
 
 
@@ -3634,26 +3641,15 @@ async def get_effect(
     return _json_response(payload)
 
 
-@_tool(_WRITE)
-async def move_video_effect(
-    scope: str,
-    effect_index: int,
-    to_index: int | None = None,
-    *,
-    layer_index: int | None = None,
-    group_index: int | None = None,
-    clip_index: int | None = None,
-) -> str:
-    """Reorder a video effect within its chain: the effect at effect_index (1-based, the same numbering get_effect uses) ends up at position to_index (1-based), or last when to_index is omitted. Reads the chain first, rejects out-of-range positions, and reports effects_before, effects_after and moved. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+async def _move_effect(kind: str, base: str, effect_index: int, to_index: int | None) -> str:
     client = _client()
-    base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
     scope_payload = await client.request("GET", base)
-    effects = _scope_effects(scope_payload, "video")
-    effect = _extract_effect_from_scope_payload(scope_payload, "video", effect_index)
+    effects = _scope_effects(scope_payload, kind)
+    effect = _extract_effect_from_scope_payload(scope_payload, kind, effect_index)
     count = len(effects)
     # Arena deletes an effect that is moved to an offset past the end, so the target is checked here.
     if to_index is not None and not 1 <= to_index <= count:
-        raise ValueError(f"to_index {to_index} is out of range; this scope has {count} video effects (1-based).")
+        raise ValueError(f"to_index {to_index} is out of range; this scope has {count} {kind} effects (1-based).")
     target = count if to_index is None else to_index
     before = _effect_labels(effects)
     request = {"scope_path": base, "effect_index": effect_index, "to_index": target}
@@ -3662,7 +3658,7 @@ async def move_video_effect(
     if effect.get("id") is None:
         raise ValueError("The effect has no id in the REST payload, so it cannot be addressed for a move.")
 
-    path = f"{base}/effects/video/move"
+    path = f"{base}/effects/{kind}/move"
     if to_index is not None:
         # The offset is a 0-based insert-before position in the current chain, counted before the effect is taken out.
         path = f"{path}/{target - 1 if target < effect_index else target}"
@@ -3675,7 +3671,7 @@ async def move_video_effect(
     for attempt in range(_REREAD_ATTEMPTS):
         if attempt:
             await asyncio.sleep(_REREAD_DELAY_S)
-        after = _scope_effects(await client.request("GET", base), "video")
+        after = _scope_effects(await client.request("GET", base), kind)
         if [item.get("id") for item in after] == expected_ids or not response.get("ok"):
             break
     moved = [item.get("id") for item in after] == expected_ids
@@ -3689,6 +3685,36 @@ async def move_video_effect(
             "note": None if moved else "The effect chain is not in the requested order after the move; see 'response' and 'effects_after'.",
         }
     )
+
+
+@_tool(_WRITE)
+async def move_video_effect(
+    scope: str,
+    effect_index: int,
+    to_index: int | None = None,
+    *,
+    layer_index: int | None = None,
+    group_index: int | None = None,
+    clip_index: int | None = None,
+) -> str:
+    """Reorder a video effect within its chain: the effect at effect_index (1-based, the same numbering get_effect uses) ends up at position to_index (1-based), or last when to_index is omitted. Reads the chain first, rejects out-of-range positions, and reports effects_before, effects_after and moved. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
+    return await _move_effect("video", base, effect_index, to_index)
+
+
+@_tool(_WRITE)
+async def move_audio_effect(
+    scope: str,
+    effect_index: int,
+    to_index: int | None = None,
+    *,
+    layer_index: int | None = None,
+    group_index: int | None = None,
+    clip_index: int | None = None,
+) -> str:
+    """Reorder an audio effect within its chain, exactly as move_video_effect does for video: the effect at effect_index (1-based) ends up at position to_index (1-based), or last when to_index is omitted. scope: composition, layer, selected-layer, group, selected-group, clip or selected-clip (pass layer_index/group_index/clip_index as the scope needs)."""
+    base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
+    return await _move_effect("audio", base, effect_index, to_index)
 
 
 @_tool(_WRITE)
@@ -4015,6 +4041,452 @@ def api_primitives() -> str:
                 "Use the Advanced Output XML tools for read-only inspection, backup, and diff on systems where Advanced Output is persisted to XML but not exposed over the live HTTP API.",
                 "Use composition/layer/clip parameter helpers for live monitoring and operator-driven parameter workflows.",
             ],
+        }
+    )
+
+
+# --- REST surface added around Arena 7.26: monitors, undo/redo, parameter animation, swap/move/merge ---
+#
+# Arena 7.29.0 mishandles a few of these calls (docs/LIVE-VALIDATION.md): it never replies to a layer move or
+# a swap that changes nothing, a column insert-move that changes nothing leaves a stray column, and insert-move
+# cannot target the position after the last column. The tools below read the current order first and never
+# send those calls.
+
+_SNAPSHOT_FORMATS = {"jpg": "jpeg", "png": "png"}
+_SNAPSHOT_INLINE_MAX_BYTES = 1_500_000
+_PHASE_SOURCES = (
+    "static",
+    "timeline",
+    "bpm_sync",
+    "composition_fft",
+    "external_fft",
+    "entity_fft",
+    "crossfader",
+    "clip_position",
+    "transition",
+    "dashboard",
+)
+
+
+def _snapshot_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "resolume-mcp-snapshots"
+
+
+async def _reread(read: Any, settled: Any) -> Any:
+    """Read state after a write, polling briefly until `settled(value)` holds."""
+    value = await read()
+    for _ in range(_REREAD_ATTEMPTS - 1):
+        if settled(value):
+            break
+        await asyncio.sleep(_REREAD_DELAY_S)
+        value = await read()
+    return value
+
+
+async def _composition_items(client: ResolumeClient, key: str) -> list[dict[str, Any]]:
+    """Id and name of every layer or column, in order, from /composition."""
+    body = _extract_body(await client.request("GET", "/composition"))
+    items = body.get(key) if isinstance(body, dict) else None
+    if not isinstance(items, list):
+        raise ValueError(f"Composition payload does not expose a '{key}' list.")
+    return [{"id": item.get("id"), "name": (item.get("name") or {}).get("value")} for item in items]
+
+
+def _require_position(name: str, value: int, count: int, what: str) -> None:
+    if not 1 <= value <= count:
+        raise ValueError(f"{name} {value} is out of range; the composition has {count} {what} (1-based).")
+
+
+@_tool(_READ_ONLY)
+async def list_monitors() -> str:
+    """List the render targets that can be captured with get_monitor_snapshot: Composition, Preview, Result, the crossfader buses, the selected layer/group and one per layer and group. Needs Arena 7.26 or later."""
+    return _json_response(await _client().request("GET", "/composition/monitors"))
+
+
+@_tool(_READ_ONLY)
+async def get_monitor_snapshot(monitor: str = "Composition", image_format: str = "jpg", save: bool = False) -> Any:
+    """Capture what a monitor is rendering right now and return it as an image, so you can see the output. monitor is a name from list_monitors (e.g. 'Composition', 'Preview', 'Layer 3') or its id. Arena captures at full composition resolution; jpg is faster and smaller, png keeps transparency. save=True also writes the image to the server's snapshot folder and reports saved_path; an image too large to return inline is saved there instead. Needs Arena 7.26 or later."""
+    fmt = (image_format or "").strip().lower().lstrip(".")
+    fmt = "jpg" if fmt == "jpeg" else fmt
+    if fmt not in _SNAPSHOT_FORMATS:
+        raise ValueError("image_format must be jpg or png.")
+    client = _client()
+    monitors = _extract_body(await client.request("GET", "/composition/monitors"))
+    if not isinstance(monitors, list):
+        raise ValueError("This Resolume build does not list monitors at /composition/monitors; snapshots need Arena 7.26 or later.")
+    wanted = str(monitor).strip()
+    match = next((m for m in monitors if str(m.get("id")) == wanted), None)
+    if match is None:
+        match = next((m for m in monitors if str(m.get("name", "")).lower() == wanted.lower()), None)
+    if match is None:
+        raise ValueError(f"No monitor named '{monitor}'. Available: {', '.join(str(m.get('name')) for m in monitors)}.")
+
+    result = await client.request_bytes(f"/composition/monitors/{match['id']}/snapshot.{fmt}")
+    data = result["content"] if result["ok"] else b""
+    info: dict[str, Any] = {
+        "monitor_id": match["id"],
+        "monitor_name": match.get("name"),
+        "associated_object": match.get("associated_object"),
+        "status_code": result["status_code"],
+        "content_type": result["content_type"],
+        "bytes": len(data),
+        "inline": True,
+        "saved_path": None,
+        "note": None,
+    }
+    if not result["ok"]:
+        info.update(inline=False, note="Arena did not return a snapshot for this monitor.")
+        return _json_response(info)
+    too_large = len(data) > _SNAPSHOT_INLINE_MAX_BYTES
+    if save or too_large:
+        folder = _snapshot_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"monitor-{match['id']}-{time.time_ns()}.{fmt}"
+        target.write_bytes(data)
+        info["saved_path"] = str(target)
+    if too_large:
+        info.update(inline=False, note=f"The image is too large to return inline ({len(data)} bytes), so it was saved to saved_path instead.")
+        return _json_response(info)
+    return [_json_response(info), Image(data=data, format=_SNAPSHOT_FORMATS[fmt])]
+
+
+async def _undo_redo(action: str, confirm_destructive: bool) -> str:
+    if not confirm_destructive:
+        return _confirmation_required(
+            action,
+            f"This will {action} the most recent step on Arena's undo stack, which is shared with the operator and cannot be previewed: "
+            f"it may be something the operator did, not your last call. Re-call with confirm_destructive=True to proceed.",
+        )
+    result = await _client().request("POST", "/composition/action", body=action)
+    done = bool(result.get("ok"))
+    body = result.get("body")
+    return _json_response(
+        {
+            "action": action,
+            "done": done,
+            "description": body if done else None,
+            "status_code": result.get("status_code"),
+            "note": None if done else (body or f"Arena answered {result.get('status_code')}."),
+        }
+    )
+
+
+@_tool(_DESTRUCTIVE)
+async def undo(confirm_destructive: bool = False) -> str:
+    """Undo the most recent step on Arena's undo stack and report what it was ('description'). The stack is shared with the operator and cannot be previewed, so this may undo their action rather than yours; structural changes (add, remove, clear, move) are on it, parameter value changes are not. Without confirm_destructive=True it only returns a confirmation request."""
+    return await _undo_redo("undo", confirm_destructive)
+
+
+@_tool(_DESTRUCTIVE)
+async def redo(confirm_destructive: bool = False) -> str:
+    """Redo the step most recently undone on Arena's undo stack and report what it was ('description'). done is false with a note when there is nothing to redo. Without confirm_destructive=True it only returns a confirmation request."""
+    return await _undo_redo("redo", confirm_destructive)
+
+
+def _animation_summary(reference: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    body = _extract_body(result)
+    if isinstance(body, str):
+        # Arena 7.29.0 sends the phase source as JSON without a content type, so the client returns it as text.
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None
+    body = body if isinstance(body, dict) else {}
+    return {
+        "rest_path": reference["rest_path"],
+        "parameter_suffix": reference["resolved_suffix"],
+        "parameter_id": reference["parameter_id"],
+        "status_code": result.get("status_code"),
+        "phase_source": body.get("phase_source"),
+        "dial": body.get("dial"),
+        "parameters": body.get("parameters") or {},
+    }
+
+
+@_tool(_READ_ONLY)
+async def get_parameter_animation(rest_path: str, parameter_suffix: str) -> str:
+    """Read what drives a parameter (its phase source): static, timeline, bpm_sync, composition_fft, external_fft, entity_fft, crossfader, clip_position, transition or dashboard. rest_path is the owner, e.g. '/composition/layers/3' or '/composition/layers/3/clips/1'; parameter_suffix is the path inside its payload, e.g. 'video/opacity'. 'parameters' lists the animation's own settings (Speed, Gain, ...) with ids you can set through set_param on '/parameter/by-id/{id}'. Needs Arena 7.26 or later."""
+    client = _client()
+    reference = await _resolve_parameter_reference(client, rest_path, parameter_suffix)
+    result = await client.request("GET", f"/parameter/by-id/{reference['parameter_id']}/phase-source")
+    return _json_response(_animation_summary(reference, result))
+
+
+@_tool(_WRITE)
+async def set_parameter_animation(rest_path: str, parameter_suffix: str, phase_source: str, dial: int = 0) -> str:
+    """Set what drives a parameter: static (no animation), timeline, bpm_sync, composition_fft, external_fft, entity_fft, crossfader, clip_position (clip parameters only), transition (clip and layer parameters only) or dashboard (needs dial 1-8). Addressing is as in get_parameter_animation. Reads the result back: phase_source_before, phase_source, applied and the new 'parameters'. Going back to static leaves the value wherever the animation left it. Needs Arena 7.26 or later."""
+    source = (phase_source or "").strip().lower()
+    if source not in _PHASE_SOURCES:
+        raise ValueError(f"phase_source must be one of: {', '.join(_PHASE_SOURCES)}.")
+    body: dict[str, Any] = {"phase_source": source}
+    if source == "dashboard":
+        if not 1 <= dial <= 8:
+            raise ValueError("phase_source 'dashboard' needs dial set to a dashboard dial number from 1 to 8.")
+        body["dial"] = dial
+    client = _client()
+    reference = await _resolve_parameter_reference(client, rest_path, parameter_suffix)
+    path = f"/parameter/by-id/{reference['parameter_id']}/phase-source"
+    before = _animation_summary(reference, await client.request("GET", path))
+    response = await client.request("PUT", path, body=body)
+    after = _animation_summary(reference, await client.request("GET", path))
+    applied = after["phase_source"] == source
+    return _json_response(
+        {
+            **after,
+            "phase_source_before": before["phase_source"],
+            "applied": applied,
+            "response": {"ok": response.get("ok"), "status_code": response.get("status_code")},
+            "note": None if applied else (response.get("body") or "Arena did not apply the phase source."),
+        }
+    )
+
+
+@_tool(_WRITE)
+async def swap_clips(layer_index: int, clip_index: int, other_layer_index: int, other_clip_index: int) -> str:
+    """Swap the contents of two clip slots (either may be empty). Reports the two clip names before and after, and swapped."""
+    if (layer_index, clip_index) == (other_layer_index, other_clip_index):
+        raise ValueError("Both arguments name the same clip slot; pick two different slots.")
+    client = _client()
+    slots = [(layer_index, clip_index), (other_layer_index, other_clip_index)]
+
+    async def names() -> list[Any]:
+        return [(await _clip_material_state(client, layer, clip))["name"] for layer, clip in slots]
+
+    before = await names()
+    response = await client.request("POST", "/composition/clips/swap", body=[f"/composition/layers/{layer}/clips/{clip}" for layer, clip in slots])
+    expected = before[::-1]
+    after = await _reread(names, lambda value: value == expected or not response.get("ok"))
+    return _json_response(
+        {
+            "slots": [{"layer_index": layer, "clip_index": clip} for layer, clip in slots],
+            "response": response,
+            "before": before,
+            "after": after,
+            # Two clips with the same name look identical before and after, so the swap cannot be confirmed by name.
+            "swapped": None if before[0] == before[1] and response.get("ok") else after == expected and bool(response.get("ok")),
+        }
+    )
+
+
+@_tool(_WRITE)
+async def swap_columns(column_index: int, other_column_index: int) -> str:
+    """Swap the positions of two columns (1-based). Reports swapped after re-reading the column order."""
+    if column_index == other_column_index:
+        raise ValueError("Both arguments name the same column; pick two different columns.")
+    client = _client()
+    before = await _composition_items(client, "columns")
+    _require_position("column_index", column_index, len(before), "columns")
+    _require_position("other_column_index", other_column_index, len(before), "columns")
+    response = await client.request("POST", "/composition/columns/swap", body=[f"/composition/columns/{column_index}", f"/composition/columns/{other_column_index}"])
+    expected = [item["id"] for item in before]
+    expected[column_index - 1], expected[other_column_index - 1] = expected[other_column_index - 1], expected[column_index - 1]
+    after = await _reread(lambda: _composition_items(client, "columns"), lambda items: [item["id"] for item in items] == expected or not response.get("ok"))
+    return _json_response(
+        {
+            "column_index": column_index,
+            "other_column_index": other_column_index,
+            "response": response,
+            "swapped": [item["id"] for item in after] == expected,
+        }
+    )
+
+
+@_tool(_WRITE)
+async def move_column(column_index: int, to_index: int) -> str:
+    """Move a column so it ends up at position to_index (both 1-based); the columns in between shift over. Reads the order first, sends nothing when the column is already there, and reports moved and column_count_after."""
+    client = _client()
+    before = await _composition_items(client, "columns")
+    count = len(before)
+    _require_position("column_index", column_index, count, "columns")
+    _require_position("to_index", to_index, count, "columns")
+    request = {"column_index": column_index, "to_index": to_index}
+    if column_index == to_index:
+        return _json_response({"request": request, "responses": [], "moved": False, "column_count_after": count, "note": "The column is already at that position."})
+
+    ids = [item["id"] for item in before]
+    source = f"/composition/columns/by-id/{ids[column_index - 1]}"
+    # insert-move puts the source before the column currently at the target index. Arena has no target for
+    # "after the last column", so the last position is reached by moving in front of the last column and
+    # then moving that last column back in front of it.
+    if to_index < column_index:
+        steps = [(to_index, source)]
+    elif to_index < count:
+        steps = [(to_index + 1, source)]
+    else:
+        steps = [] if column_index == count - 1 else [(count, source)]
+        steps.append((count - 1, f"/composition/columns/by-id/{ids[-1]}"))
+    responses = []
+    for target, body in steps:
+        response = await client.request("POST", f"/composition/columns/{target}/insert-move", body=body)
+        responses.append({"path": response.get("path"), "ok": response.get("ok"), "status_code": response.get("status_code")})
+        if not response.get("ok"):
+            break
+
+    expected = [item for item in ids if item != ids[column_index - 1]]
+    expected.insert(to_index - 1, ids[column_index - 1])
+    failed = not all(response["ok"] for response in responses)
+    after = await _reread(lambda: _composition_items(client, "columns"), lambda items: [item["id"] for item in items] == expected or failed)
+    moved = [item["id"] for item in after] == expected
+    return _json_response(
+        {
+            "request": request,
+            "responses": responses,
+            "moved": moved,
+            "column_count_after": len(after),
+            "note": None if moved else "The columns are not in the requested order after the move; see 'responses'.",
+        }
+    )
+
+
+@_tool(_WRITE)
+async def move_layer(layer_index: int, to_index: int) -> str:
+    """Move a layer so it ends up at position to_index in the layer list (both 1-based; layer 1 is the bottom of the stack). Positions count every layer, grouped or not, as get_composition_summary lists them; a layer moved next to grouped layers may join their group. Reads the order first, sends nothing when the layer is already there, and reports moved, the layer names before and after, and order_after (each layer's position before the move, in its new order)."""
+    client = _client()
+    before = await _composition_items(client, "layers")
+    count = len(before)
+    _require_position("layer_index", layer_index, count, "layers")
+    _require_position("to_index", to_index, count, "layers")
+    names = [item["name"] for item in before]
+    request = {"layer_index": layer_index, "to_index": to_index}
+    if layer_index == to_index:
+        return _json_response(
+            {
+                "request": request,
+                "response": None,
+                "layers_before": names,
+                "layers_after": names,
+                "order_after": list(range(1, count + 1)),
+                "moved": False,
+                "note": "The layer is already at that position.",
+            }
+        )
+
+    ids = [item["id"] for item in before]
+    # The body names the layer to insert before; no body means the end of the composition.
+    if to_index == count:
+        body = None
+    else:
+        body = f"/composition/layers/by-id/{ids[to_index - 1] if to_index < layer_index else ids[to_index]}"
+    response = await client.request("POST", f"/composition/layers/{layer_index}/move", body=body)
+
+    expected = [item for item in ids if item != ids[layer_index - 1]]
+    expected.insert(to_index - 1, ids[layer_index - 1])
+    after = await _reread(lambda: _composition_items(client, "layers"), lambda items: [item["id"] for item in items] == expected or not response.get("ok"))
+    moved = [item["id"] for item in after] == expected
+    return _json_response(
+        {
+            "request": request,
+            "response": response,
+            "layers_before": names,
+            "layers_after": [item["name"] for item in after],
+            "order_after": [ids.index(item["id"]) + 1 if item["id"] in ids else None for item in after],
+            "moved": moved,
+            "note": None if moved else "The layers are not in the requested order after the move; see 'response'.",
+        }
+    )
+
+
+@_tool(_WRITE)
+async def remove_layer_from_group(layer_index: int) -> str:
+    """Take a layer (1-based layer_index) out of its layer group, back to composition level. Arena answers 412 when the layer is not in a group."""
+    result = await _client().request("POST", f"/composition/layers/{layer_index}/remove-from-group")
+    if result.get("status_code") == 412:
+        result["note"] = f"Layer {layer_index} is not in a group."
+    return _json_response(result)
+
+
+@_tool(_DESTRUCTIVE)
+async def merge_clip(
+    layer_index: int,
+    clip_index: int,
+    source_layer_index: int,
+    source_clip_index: int,
+    clear_source: bool = False,
+    confirm_destructive: bool = False,
+) -> str:
+    """Merge the tracks of a source clip into the clip at layer_index/clip_index, e.g. to put one clip's audio under another's video. A track the target already has is replaced (merging a video clip into a video clip swaps its picture). clear_source=True also empties the source slot. Destructive: without confirm_destructive=True it only returns a confirmation request."""
+    target = (layer_index, clip_index)
+    source = (source_layer_index, source_clip_index)
+    if target == source:
+        raise ValueError("A clip cannot be merged into itself; pick a different source clip.")
+    if not confirm_destructive:
+        return _confirmation_required(
+            "merge_clip",
+            f"This will merge clip {source[0]}/{source[1]} into clip {target[0]}/{target[1]}, replacing any track the target already has"
+            f"{' and clearing the source slot' if clear_source else ''}. Re-call with confirm_destructive=True to proceed.",
+        )
+    client = _client()
+
+    async def names() -> list[Any]:
+        return [(await _clip_material_state(client, layer, clip))["name"] for layer, clip in (target, source)]
+
+    before = await names()
+    response = await client.request(
+        "POST",
+        f"/composition/layers/{target[0]}/clips/{target[1]}/merge",
+        body={"source": f"/composition/layers/{source[0]}/clips/{source[1]}", "clear_source": clear_source},
+    )
+    after = await names()
+    return _json_response(
+        {
+            "target": {"layer_index": target[0], "clip_index": target[1]},
+            "source": {"layer_index": source[0], "clip_index": source[1]},
+            "clear_source": clear_source,
+            "response": response,
+            "target_before": before[0],
+            "target_after": after[0],
+            "source_before": before[1],
+            "source_after": after[1],
+        }
+    )
+
+
+def _effect_labels_or_empty(payload: Any, effect_kind: str) -> list[Any]:
+    try:
+        return _effect_labels(_scope_effects(payload, effect_kind))
+    except ValueError:
+        return []
+
+
+@_tool(_WRITE)
+async def copy_effects(
+    scope: str,
+    source_scope: str,
+    *,
+    layer_index: int | None = None,
+    group_index: int | None = None,
+    clip_index: int | None = None,
+    source_layer_index: int | None = None,
+    source_group_index: int | None = None,
+    source_clip_index: int | None = None,
+) -> str:
+    """Copy every video and audio effect from a source onto a target. The copies are appended to the target's own effects, so copying twice duplicates them; the source's Transform is not copied. scope (the target) is composition, layer, selected-layer, group, selected-group, clip or selected-clip with layer_index/group_index/clip_index; source_scope is composition, layer, group or clip with the source_* indices. Reports the target's effects before and after, and added."""
+    if (source_scope or "").strip().lower().startswith("selected"):
+        raise ValueError("source_scope cannot be a selected-* scope; Arena only accepts an indexed path as the source. Use composition, layer, group or clip.")
+    base = _effect_scope_path(scope, index=group_index, layer_index=layer_index, clip_index=clip_index)
+    source = _effect_scope_path(source_scope, index=source_group_index, layer_index=source_layer_index, clip_index=source_clip_index)
+    if base == source:
+        raise ValueError("The source and the target are the same; copying effects onto itself would only duplicate them.")
+    client = _client()
+    before_payload = await client.request("GET", base)
+    before = {kind: _effect_labels_or_empty(before_payload, kind) for kind in ("video", "audio")}
+    response = await client.request("POST", f"{base}/copy-effects", body=source)
+
+    async def read() -> dict[str, list[Any]]:
+        payload = await client.request("GET", base)
+        return {kind: _effect_labels_or_empty(payload, kind) for kind in ("video", "audio")}
+
+    after = await _reread(read, lambda value: value != before or not response.get("ok"))
+    return _json_response(
+        {
+            "target_path": base,
+            "source_path": source,
+            "response": response,
+            "video_effects_before": before["video"],
+            "video_effects_after": after["video"],
+            "audio_effects_before": before["audio"],
+            "audio_effects_after": after["audio"],
+            "added": len(after["video"]) + len(after["audio"]) - len(before["video"]) - len(before["audio"]),
         }
     )
 

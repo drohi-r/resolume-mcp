@@ -155,5 +155,46 @@ Run of `scripts/live_probe.py --write-checks` plus a tool sweep against a blank 
 - There is no `/composition/clear` route: `GET` returns the route-not-found `404`, while POST-only routes such as `/composition/disconnect-all` return `405`, and the path is not in the shipped spec. `clear_composition` now posts `clearclips` to every layer and verifies from `/composition`.
 - Composition transport is `tempocontroller/play_state`, a `ParamChoice` of `Play`, `Pause`, `Stop`. A WebSocket `set` round trip `Play -> Pause -> Play` verified by REST read-back. There is no `transport/playing` on the composition. `set_composition_playing` now sets `play_state`.
 - `/composition/save`, `/composition/open`, `/composition/new` and `/composition/action` (undo / redo) answer `GET` with `405`, so the routes exist on this build. They were not posted to.
-- New in the REST API since 7.26 and not wrapped by named tools yet: `/composition/monitors` with PNG / JPEG snapshots (a `200` JPEG was read back), `/composition/action`, `/parameter/by-id/{id}/phase-source`, clip / column swap, merge and insert-move, layer `move` and `remove-from-group`, `copy-effects`.
+- The REST surface added in 7.26 is covered in the next section.
 - The Advanced Output XML readers still parse `Preferences/AdvancedOutput.xml`, but that file was last written by 7.23.2. A file saved by 7.29 has not been checked.
+
+### REST surface added in 7.26 (checked on 7.29.0, 2026-11-29)
+
+Same blank composition, restored afterwards. Each named tool was run against Arena after the raw endpoints were probed.
+
+Monitors:
+
+- `/composition/monitors` lists `Composition`, `Preview`, `Result`, `Bus A`, `Bus B`, `Selected Group`, `Selected Layer` and one target per layer and group. Layer and group targets carry `associated_object` (a `by-id` path); the list changes as layers and groups are added or removed.
+- `/composition/monitors/{id}/snapshot.jpg` and `.png` (and `snapshot`, an alias for PNG) return the frame at full composition resolution: 1920x1080 here, about 33 kB JPEG / 36 kB PNG for a black frame, in 0.1 to 0.2 s. Query parameters for a smaller size (`width`, `size`, `scale`, `w`/`h`) are ignored. An unknown id is `404`.
+- `Preview` renders the selected clip without it being connected, so a clip can be looked at without reaching the output.
+- `get_monitor_snapshot` returns the image as MCP image content next to a JSON text block.
+
+Undo and redo:
+
+- `POST /composition/action` with `text/plain` `undo` or `redo` answers `200` with a description of the step (`Add Column`, `Clear 1 Clip(s)`). Nothing left to do is `412` with `Nothing to undo` / `Nothing to redo`. Any other body, including the JSON string `"undo"`, is `400 Invalid action`.
+- The stack is Arena's own and is shared with the operator and with every earlier REST call. Parameter value changes are not on it: an `undo` sent right after a REST opacity change left the opacity alone and instead restored a clip that had been cleared several minutes earlier. There is no way to read the stack first, so `undo` and `redo` require `confirm_destructive=True`.
+
+Parameter animation:
+
+- `GET /parameter/by-id/{id}/phase-source` returns `{"phase_source": "static", "dial": null}`, plus a `parameters` object once a source is set (`bpm_sync` and `timeline`: `Speed`, `Multiplier`, `Interval`, `Max Distance`, `PlayDirection`, `PlayMode`; `composition_fft`: `FrequencyRange`, `Gain`, `Fallback`, `ValueBehaviour`, `Filter`). Each is a real parameter with its own id.
+- The reply has no `Content-Type`, so the client returns it as text; the tools parse it.
+- `PUT` with `{"phase_source": ...}` answers `204`. Errors are `400` with a reason: `clip_position is only available on clip parameters`, `dashboard requires 'dial' field (1-8)`, and the list of supported sources for an unknown one.
+- `DELETE`, or `PUT` with `static`, removes the animation and leaves the value where the animation left it (layer opacity stayed at `0.0`).
+
+Swap, move and merge:
+
+- `POST /composition/clips/swap` with a JSON array of two clip paths swaps their contents; an empty slot is a valid side. An unknown path is `400 Unknown clip URL`.
+- `POST /composition/columns/swap` with a JSON array of two column paths swaps their positions.
+- `POST /composition/columns/{n}/insert-move` with a column path as `text/plain` moves that column to just before the column currently at `n`. Index `count + 1` is `404`, so there is no direct way to move a column to the end; `move_column` moves it in front of the last column and then moves the last column back in front of it.
+- `POST /composition/layers/{n}/move` with a layer path as `text/plain` moves the layer to just before that layer; with no body it moves it to the end (the top of the stack). A layer group path moves it to the end of that group.
+- `POST /composition/layergroups/{g}/move-layer` takes the layer path as `text/plain` too. A JSON object is `400 Unknown object URL`, which is what `move_layer_to_group` used to send.
+- `POST /composition/layers/{n}/remove-from-group` answers `204`, or `412 canceled` when the layer is not in a group.
+- `POST .../clips/{c}/merge` with `{"source": <clip path>, "clear_source": bool}`: merging a video-only clip into another video-only clip replaced the target's video (the target became the source clip). `clear_source` empties the source slot.
+- `POST .../copy-effects` with a source path as `text/plain` appends the source's effects to the target's, without the source's `Transform`. Running it twice duplicates them. Clip to clip and clip to layer both worked.
+- `effects/audio/move[/{offset}]` behaves like the video form (`/effects/by-id/{id}` in the body, 0-based insert-before offset).
+
+Calls Arena 7.29.0 mishandles, which the tools avoid by reading the order first:
+
+- A layer move that changes nothing (to the end when already last, before itself, before its own next neighbour) is never answered; the request hangs until the client times out. The same happens for a column or clip swapped with itself.
+- A column `insert-move` that changes nothing (before itself or before its next neighbour) answers `204` and leaves a new empty column at that position.
+- `POST /composition/columns/{n}/insert-copy` makes the copy and is never answered (three out of three attempts, on fresh connections). It is not wrapped.
