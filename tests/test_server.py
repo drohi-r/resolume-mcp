@@ -2247,8 +2247,9 @@ async def test_move_layer_to_group(mock_client_factory):
     fake.request = AsyncMock(return_value={"ok": True, "path": "/api/v1/composition/layergroups/1/move-layer"})
     mock_client_factory.return_value = fake
 
-    payload = json.loads(await move_layer_to_group(1, '{"layerIndex":4}'))
+    payload = json.loads(await move_layer_to_group(1, 4))
     assert payload["path"] == "/api/v1/composition/layergroups/1/move-layer"
+    fake.request.assert_awaited_once_with("POST", "/composition/layergroups/1/move-layer", body="/composition/layers/4")
 
 
 @pytest.mark.asyncio

@@ -7,10 +7,10 @@
 <p align="center">
   <a href="https://github.com/drohi-r/resolume-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-orange?style=for-the-badge" alt="License"></a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-blue?style=for-the-badge" alt="Python 3.12+">
-  <img src="https://img.shields.io/badge/MCP_Tools-159-9B59FF?style=for-the-badge" alt="159 MCP Tools">
+  <img src="https://img.shields.io/badge/MCP_Tools-173-9B59FF?style=for-the-badge" alt="173 MCP Tools">
 </p>
 
-An MCP server for [Resolume Arena and Avenue](https://resolume.com). Exposes 159 tools by default (209 with `RESOLUME_EXPERIMENTAL_TOOLS=1`) covering composition control, playback, Advanced Output management, and show recovery — so AI assistants can operate Resolume via REST, WebSocket, and OSC.
+An MCP server for [Resolume Arena and Avenue](https://resolume.com). Exposes 173 tools by default (223 with `RESOLUME_EXPERIMENTAL_TOOLS=1`) covering composition control, playback, Advanced Output management, and show recovery — so AI assistants can operate Resolume via REST, WebSocket, and OSC.
 
 Checked live against Arena 7.29.0 and 7.23.2 on Windows; what each build does and does not expose is recorded in [docs/LIVE-VALIDATION.md](docs/LIVE-VALIDATION.md).
 
@@ -20,11 +20,11 @@ Built for live production. Pairs with [grandMA2 MCP](https://github.com/drohi-r/
 
 | Area | What you get |
 |------|-------------|
-| **Composition control** | Layers, clips, columns, groups, decks — get snapshots, trigger playback, manage media, batch operations |
+| **Composition control** | Layers, clips, columns, groups, decks — get snapshots, trigger playback, manage media, batch operations. Swap, move and merge clips, columns and layers; undo and redo |
 | **Advanced Output** | Screen and slice management via both REST API and XML inspection. Backup, diff, rename, reroute, warp alignment |
-| **Playback & monitoring** | Transport control, parameter subscriptions, state polling, show-readiness audits |
-| **Effects** | Add, remove, move, rename effects across composition, layer, group, and clip scopes |
-| **Safety** | 33 destructive tools gated behind `confirm_destructive=True`, plus path-based gating on the generic REST/WebSocket/OSC tools. Host allowlist. Atomic XML writes. JSONL audit log of every write |
+| **Playback & monitoring** | Transport control, parameter subscriptions and animation, state polling, show-readiness audits. Monitor snapshots returned as images, so the assistant can see the output |
+| **Effects** | Add, remove, move, rename and copy video and audio effects across composition, layer, group, and clip scopes |
+| **Safety** | 36 destructive tools gated behind `confirm_destructive=True`, plus path-based gating on the generic REST/WebSocket/OSC tools. Host allowlist. Atomic XML writes. JSONL audit log of every write |
 
 ## Quick start
 
@@ -65,7 +65,7 @@ The server reads configuration from environment variables. All have sensible def
 
 ```mermaid
 graph TD
-    A["Resolume MCP Server<br/><code>resolume_mcp</code><br/>159 tools · safety gate · audit log"] --> B
+    A["Resolume MCP Server<br/><code>resolume_mcp</code><br/>173 tools · safety gate · audit log"] --> B
     A --> C
     A --> D
     B["REST Client<br/>Composition · clips · layers · effects"] --> E
@@ -74,7 +74,7 @@ graph TD
     E["Resolume Arena / Avenue<br/>HTTP API on port 8080"]
 
     F["Advanced Output Engine<br/>XML inspection · atomic writes · backup"] -.-> A
-    G["Safety Gate<br/>33 destructive ops + generic-tool path gate"] -.-> A
+    G["Safety Gate<br/>36 destructive ops + generic-tool path gate"] -.-> A
 
     style A fill:#1a1a2e,stroke:#9B59FF,color:#fff
     style B fill:#1a1a2e,stroke:#9B59FF,color:#fff
@@ -187,8 +187,12 @@ The server includes 7 operator skills — structured workflows for common live-s
 - Parameter reads come from the REST payload, one request per layer/clip/deck. WebSocket results report `bootstrap_message_count` instead of embedding Resolume's startup state.
 - Named `set_*` tools verify by reading the value back over REST: `value_before`, `value_after`, `verified`.
 - `subscribe_*` tools watch for `duration_s` seconds (max 30) on one connection and return the updates received. Subscriptions end when the call returns, so the `unsubscribe_*` no-ops are only registered with `RESOLUME_EXPERIMENTAL_TOOLS=1`.
-- Effects are numbered from 1 in `get_effect`, `remove_effect`, `rename_effect` and `move_video_effect`; on video the built-in Transform is effect 1. `add_effect` appends, and its optional `effect_index` is Arena's raw 0-based insert offset.
-- `move_video_effect` moves the effect at `effect_index` to position `to_index` (last when omitted), then reports `effects_before`, `effects_after` and `moved`. It rejects out-of-range positions before sending anything, because Arena deletes an effect that is moved past the end of its chain.
+- Effects are numbered from 1 in `get_effect`, `remove_effect`, `rename_effect`, `move_video_effect` and `move_audio_effect`; on video the built-in Transform is effect 1. `add_effect` appends, and its optional `effect_index` is Arena's raw 0-based insert offset.
+- `move_video_effect` and `move_audio_effect` move the effect at `effect_index` to position `to_index` (last when omitted), then report `effects_before`, `effects_after` and `moved`. They reject out-of-range positions before sending anything, because Arena deletes an effect that is moved past the end of its chain.
+- `get_monitor_snapshot` returns the image itself, at composition resolution, for any monitor that `list_monitors` shows. The `Preview` monitor shows the selected clip without putting it on the output. `save=True` also writes the file to the server's snapshot folder; an image over 1.5 MB is saved there instead of returned inline. Needs Arena 7.26 or later, like the next three items.
+- `undo` and `redo` act on Arena's own undo stack and report what was undone. The stack is shared with the operator and cannot be previewed, so both need `confirm_destructive=True`. Structural changes are on it; parameter value changes are not.
+- `get_parameter_animation` and `set_parameter_animation` read and set what drives a parameter (timeline, BPM sync, FFT, dashboard dial, ...) and return the animation's own settings with their ids.
+- `swap_clips`, `swap_columns`, `move_column`, `move_layer`, `move_layer_to_group`, `remove_layer_from_group`, `merge_clip` and `copy_effects` rearrange the composition. The move and swap tools read the current order first and send nothing when there is nothing to change: Arena 7.29.0 never answers such a call, and for columns it leaves a stray column behind.
 - `clear_composition` runs `clearclips` on every layer (Arena has no clear-composition endpoint) and reports any clip that still holds media.
 - `set_composition_playing` plays or pauses the composition transport through `tempocontroller/play_state` and verifies it.
 - Advanced Output over REST/WebSocket returns 404 on Arena 7.23 (macOS and Windows) and 7.29 (Windows), so those tools are hidden unless `RESOLUME_EXPERIMENTAL_TOOLS=1`. The `*_xml` tools work on the local `AdvancedOutput.xml` and are always registered.
@@ -199,7 +203,7 @@ The server includes 7 operator skills — structured workflows for common live-s
 
 Since 7.26, Arena, Avenue and Wire ship their own MCP server in the `mcp` folder of the install ([Resolume's guide](https://resolume.com/support/en/mcp-servers)). Both servers talk to the same webserver and can run side by side.
 
-- Resolume describes its server as mostly for building and modifying a composition rather than for live performance. It can capture output snapshots and set parameter animation, which this server does not wrap yet.
+- Resolume describes its server as mostly for building and modifying a composition rather than for live performance. Both servers can capture output snapshots and set parameter animation.
 - It is limited to what the REST API exposes, so it cannot create or modify Advanced Output screens and slices. This server reads and edits `AdvancedOutput.xml` directly, with backup, diff and restore.
 - This server adds the show-side pieces: readiness audits, confirmation gating on destructive calls, a host allowlist, the audit log, OSC, and WebSocket parameter watching.
 

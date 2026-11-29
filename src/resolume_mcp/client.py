@@ -154,6 +154,23 @@ class ResolumeClient:
             "body": parsed,
         }
 
+    async def request_bytes(self, path: str, *, timeout_s: float = 15.0) -> dict[str, Any]:
+        """GET a binary resource such as a monitor snapshot. `request` decodes every body as text, which mangles an image."""
+        normalized = normalize_api_path(path)
+        url = join_url(self.config.http_base_url, normalized)
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                response = await client.get(url)
+        except httpx.TransportError as exc:
+            raise ResolumeConnectionError(_unreachable_message(self.config.http_base_url, exc)) from exc
+        return {
+            "path": normalized,
+            "status_code": response.status_code,
+            "ok": response.is_success,
+            "content_type": response.headers.get("content-type", ""),
+            "content": response.content,
+        }
+
     async def websocket_action(
         self,
         action: str,

@@ -8,7 +8,7 @@ This file is the current internal handoff snapshot for the public `resolume-mcp`
 
 - Repo path: wherever this repo is cloned (e.g. `C:\Users\<user>\resolume-mcp` on the Windows media servers)
 - Project type: private MCP server for Resolume Arena/Avenue
-- Validation status: `312 passed` (2026-11-29, Windows)
+- Validation status: `375 passed` (2026-11-29, Windows)
 - Windows live probe: `scripts/live_probe.py --write-checks` passed on Arena 7.23.2 on 2026-10-12 and on Arena 7.29.0 on 2026-11-29; findings are in `docs/LIVE-VALIDATION.md`
 - Live validation: local Resolume instance confirmed reachable on `127.0.0.1:8080`
 - Validation environment: macOS laptop
@@ -132,7 +132,9 @@ This file is the current internal handoff snapshot for the public `resolume-mcp`
 
 ### Open after the Arena 7.29.0 check (2026-11-29)
 
-- Wrap the REST surface added in Arena 7.26: monitor snapshots (`/composition/monitors`), undo/redo (`/composition/action`), parameter animation (`/parameter/by-id/{id}/phase-source`), and swap/merge/move for clips, columns and layers.
+- The REST surface added in Arena 7.26 is wrapped (monitor snapshots, undo/redo, parameter animation, swap/move/merge, copy-effects, audio effect order); see `docs/LIVE-VALIDATION.md`. Still unwrapped:
+  - column `insert-copy`: Arena 7.29.0 makes the copy but never answers the request, so a tool would always time out. `duplicate_column` then `move_column` gives the same result.
+  - `layergroups/{g}/move` (reordering a whole group), `remove-audio-track` / `remove-video-track`, and the `by-id` forms of the clip, column, layer and deck endpoints.
 
 ### Gaps found in the AvoidRafa show sessions (Arena 7.23.2, Sep–Oct 2026)
 
